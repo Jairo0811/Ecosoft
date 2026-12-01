@@ -21,6 +21,14 @@ reales se verifican en el job `sqlserver-integration` de la CI.
 | Usuarios                  | ![](before-usuarios-light-1440.webp) suspensión sin confirmar | ![](after-usuarios-suspender-dark-1440.webp)                             |
 | Asistencia documental     | ![](before-ia-light-1440.webp) UUID manual, JSON crudo        | ![](after-ia-light-1440.webp) ![](after-ia-dark-390.webp)                |
 
+| Evaluación y adjudicación | ![](before-evaluaciones-light-1440.webp) matriz creada con UUID de subasta | ![](after-evaluaciones-light-1440.webp) ![](after-evaluaciones-registrar-light-1440.webp) ![](after-evaluaciones-aprobar-dark-1440.webp) ![](after-evaluaciones-light-390.webp) |
+| Proyectos y contratos PPA | ![](before-contratos-light-1440.webp) estados en bruto, un único "siguiente estado" | ![](after-contratos-light-1440.webp) ![](after-contratos-activar-light-1440.webp) ![](after-contratos-dark-390.webp) |
+
+Las capturas de Evaluación y Proyectos/Contratos se añadieron el 1 de diciembre de 2026 con la
+misma metodología, locale `es-DO` y zona `America/Santo_Domingo`. Muestran el registro de una
+evaluación con un puntaje fuera de rango (validación visible), la aprobación de una adjudicación
+con fundamento obligatorio y la activación de un contrato con fecha de firma real.
+
 El `main` anterior arrancaba siempre en tema oscuro, sin considerar la preferencia del sistema
 (se podía alternar manualmente); la versión nueva parte de la preferencia del sistema y también
 permite alternarla.
