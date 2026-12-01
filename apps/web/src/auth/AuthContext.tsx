@@ -10,10 +10,14 @@ import {
 } from 'react';
 import type { SessionUser } from '@ecosoft/shared';
 import {
+  COOKIE_OPERATION_TIMEOUT_MS,
   SESSION_EXPIRED_EVENT,
   apiClient,
   authStorage,
+  beginSession,
+  endLocalSession,
   refreshSession,
+  runCookieOperation,
   trustedWebHeaders,
 } from '../api/client';
 import { resetSessionCache } from '../api/queryClient';
@@ -48,7 +52,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const endSession = useCallback(async (reason: SessionEndReason) => {
-    authStorage.clear();
+    endLocalSession();
     authStorage.setSessionHint(false);
     identityRef.current = null;
     // Unmount protected screens first so no query re-subscribes while the cache is purged.
@@ -90,24 +94,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(
     async (email: string, password: string) => {
-      const { data } = await apiClient.post<{ accessToken: string; user: SessionUser }>(
-        '/auth/login',
-        { email, password },
+      // Waits for any pending refresh or logout so their Set-Cookie cannot land after this one.
+      const { data } = await runCookieOperation(() =>
+        apiClient.post<{ accessToken: string; user: SessionUser }>('/auth/login', {
+          email,
+          password,
+        }),
       );
-      authStorage.setToken(data.accessToken);
+      beginSession(data.accessToken);
       await establish(data.user);
     },
     [establish],
   );
 
   const logout = useCallback(async () => {
-    try {
-      await apiClient.post('/auth/logout', {}, { headers: trustedWebHeaders });
-    } catch {
+    // The local session ends at once (nothing in flight may restore it). Revocation is queued
+    // behind any pending refresh so it presents the cookie the browser holds by then.
+    const ending = endSession('logout');
+    const revocation = runCookieOperation(() =>
+      apiClient.post(
+        '/auth/logout',
+        {},
+        { headers: trustedWebHeaders, timeout: COOKIE_OPERATION_TIMEOUT_MS },
+      ),
+    ).catch(() => {
       // The local session is terminated regardless; the server revokes by refresh cookie.
-    } finally {
-      await endSession('logout');
-    }
+    });
+    await Promise.all([ending, revocation]);
   }, [endSession]);
 
   const hasPermission = useCallback(

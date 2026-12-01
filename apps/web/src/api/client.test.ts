@@ -4,7 +4,15 @@ import {
   type AxiosResponse,
   type InternalAxiosRequestConfig,
 } from 'axios';
-import { SESSION_EXPIRED_EVENT, apiClient, authStorage } from './client';
+import {
+  SESSION_EXPIRED_EVENT,
+  StaleSessionError,
+  apiClient,
+  authStorage,
+  beginSession,
+  endLocalSession,
+  refreshSession,
+} from './client';
 
 type Handler = (config: InternalAxiosRequestConfig) => { status: number; data?: unknown };
 
@@ -89,7 +97,7 @@ describe('apiClient session handling', () => {
     useServer((config) => {
       if (config.url === '/auth/refresh') {
         // Meanwhile user B signed in on this tab.
-        authStorage.setToken('token-user-b');
+        beginSession('token-user-b');
         return { status: 401 };
       }
       return { status: 401 };
@@ -140,6 +148,72 @@ describe('apiClient session handling', () => {
     });
     await expect(apiClient.get('/bids')).resolves.toMatchObject({ data: { ok: true } });
     expect(refreshes).toBe(2);
+    expect(expired).not.toHaveBeenCalled();
+  });
+  it('does not share a refresh of an ended session with the next one', async () => {
+    authStorage.setToken('token-user-a');
+    const pending: Array<() => void> = [];
+    let refreshes = 0;
+    apiClient.defaults.adapter = (config) => {
+      refreshes += 1;
+      const token = refreshes === 1 ? 'late-a' : 'fresh-b';
+      return new Promise((resolve) => {
+        pending.push(() =>
+          resolve({
+            status: 200,
+            statusText: '200',
+            headers: {},
+            config,
+            data: { accessToken: token, user: user(token) },
+          }),
+        );
+      });
+    };
+    const stale = refreshSession();
+    endLocalSession();
+    beginSession('token-user-b');
+    const current = refreshSession();
+    expect(current).not.toBe(stale);
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
+    pending.shift()!();
+    await expect(stale).rejects.toBeInstanceOf(StaleSessionError);
+    expect(authStorage.getToken()).toBe('token-user-b');
+    // The new session's refresh ran only after the stale one settled (cookie operations queue).
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
+    pending.shift()!();
+    await expect(current).resolves.toMatchObject({ accessToken: 'fresh-b' });
+    expect(authStorage.getToken()).toBe('fresh-b');
+    expect(expired).not.toHaveBeenCalled();
+  });
+
+  it('does not replay a request whose session ended while its refresh was in flight', async () => {
+    authStorage.setToken('old');
+    let releaseRefresh: () => void = () => undefined;
+    const calls = useServer(() => ({ status: 401 }));
+    const adapter = apiClient.defaults.adapter as (
+      config: InternalAxiosRequestConfig,
+    ) => Promise<AxiosResponse>;
+    apiClient.defaults.adapter = (config) => {
+      if (config.url !== '/auth/refresh') return adapter(config);
+      calls.push({ url: '/auth/refresh' });
+      return new Promise((resolve) => {
+        releaseRefresh = () =>
+          resolve({
+            status: 200,
+            statusText: '200',
+            headers: {},
+            config,
+            data: { accessToken: 'late', user: user('a') },
+          });
+      });
+    };
+    const request = apiClient.get('/bids');
+    await vi.waitFor(() => expect(calls.some((call) => call.url === '/auth/refresh')).toBe(true));
+    endLocalSession();
+    releaseRefresh();
+    await expect(request).rejects.toBeInstanceOf(Error);
+    expect(authStorage.getToken()).toBeNull();
+    expect(calls.filter((call) => call.url === '/bids')).toHaveLength(1);
     expect(expired).not.toHaveBeenCalled();
   });
 });
