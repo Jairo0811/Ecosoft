@@ -1,469 +1,449 @@
-import { CheckCircleOutlined, PublishOutlined } from '@mui/icons-material';
+import { useState } from 'react';
 import {
-  Alert,
+  AddOutlined,
+  CheckCircleOutlined,
+  GavelOutlined,
+  PublishOutlined,
+} from '@mui/icons-material';
+import {
   Box,
   Button,
   Card,
   Chip,
-  CircularProgress,
-  Dialog,
-  DialogActions,
-  DialogContent,
-  DialogTitle,
-  FormControl,
-  InputLabel,
-  MenuItem,
-  Select,
   Stack,
   Tab,
+  TablePagination,
   Tabs,
-  TextField,
   Typography,
 } from '@mui/material';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
 import { apiClient } from '../api/client';
-import { getApiErrorMessage } from '../api/errors';
 import { useAuth } from '../auth/AuthContext';
-import { PageHeader } from '../components/PageState';
-
-interface Matrix {
-  id: string;
-  name: string;
-  status: string;
-  versionNumber: number;
-  auction: { code: string; title: string };
-  criteria: { id: string; type: string; title: string; weight: string; maximumScore: string }[];
-}
-interface Evaluation {
-  id: string;
-  type: string;
-  totalScore: string;
-  status: string;
-  bid: { projectName: string; organization: { legalName: string }; auction: { code: string } };
-  evaluator: { firstName: string; lastName: string };
-}
-interface Award {
-  id: string;
-  resolutionNumber: string;
-  status: string;
-  awardedPrice: string;
-  awardedCapacityMw: string;
-  bid: { projectName: string; organization: { legalName: string } };
-  auction: { code: string };
-}
-const trustedHeaders = { 'X-Requested-With': 'EcoSoftWeb' };
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { useNotify } from '../components/Feedback';
+import { EmptyState, ErrorState, LoadingState, PageHeader } from '../components/PageState';
+import { SummaryList } from '../components/SummaryList';
+import { formatDateTime, formatMoney, formatNumber, formatUnit } from '../utils/format';
+import {
+  awardStatusLabels,
+  awardStatusTone,
+  evaluationTypeLabels,
+  matrixStatusLabels,
+  matrixStatusTone,
+} from './lifecycle';
+import { AwardDialog } from './evaluations/AwardDialog';
+import { EvaluationDialog } from './evaluations/EvaluationDialog';
+import { MatrixDialog } from './evaluations/MatrixDialog';
+import { percent, type Award, type Evaluation, type Matrix } from './evaluations/model';
+import { trustedHeaders, type Paginated } from './offers/model';
 
 export function EvaluationsPage() {
-  const [tab, setTab] = useState(0);
-  const [matrixOpen, setMatrixOpen] = useState(false);
-  const [evaluationOpen, setEvaluationOpen] = useState(false);
-  const [awardOpen, setAwardOpen] = useState(false);
-  const [matrixForm, setMatrixForm] = useState({
-    auctionId: '',
-    name: '',
-    technicalTitle: 'Calidad técnica de la propuesta',
-    financialTitle: 'Competitividad económica de la oferta',
-  });
-  const [evaluationForm, setEvaluationForm] = useState<{
-    matrixId: string;
-    bidId: string;
-    type: 'TECNICA' | 'FINANCIERA';
-    comments: string;
-  }>({ matrixId: '', bidId: '', type: 'TECNICA', comments: '' });
-  const [scores, setScores] = useState<Record<string, string>>({});
-  const [awardForm, setAwardForm] = useState({
-    bidId: '',
-    resolutionNumber: '',
-    awardedPrice: '',
-    awardedCapacityMw: '',
-    justification: '',
-  });
   const { user } = useAuth();
+  const can = (permission: string) => Boolean(user?.permissions.includes(permission));
+  const notify = useNotify();
   const queryClient = useQueryClient();
+  const [tab, setTab] = useState(0);
+  const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(20);
+  const [dialog, setDialog] = useState<'matrix' | 'evaluation' | 'award' | null>(null);
+  const [toPublish, setToPublish] = useState<Matrix | null>(null);
+  const [toApprove, setToApprove] = useState<Award | null>(null);
+
   const matrices = useQuery({
     queryKey: ['evaluation-matrices'],
     queryFn: () =>
       apiClient.get<{ data: Matrix[] }>('/evaluations/matrices').then(({ data }) => data.data),
   });
   const evaluations = useQuery({
-    queryKey: ['evaluations'],
+    queryKey: ['evaluations', { page, pageSize }],
     queryFn: () =>
-      apiClient.get<{ data: Evaluation[] }>('/evaluations').then(({ data }) => data.data),
+      apiClient
+        .get<Paginated<Evaluation>>('/evaluations', { params: { page: page + 1, pageSize } })
+        .then(({ data }) => data),
+    placeholderData: (previous) => previous,
   });
   const awards = useQuery({
     queryKey: ['awards'],
     queryFn: () =>
       apiClient.get<{ data: Award[] }>('/evaluations/awards/list').then(({ data }) => data.data),
-    enabled: user?.permissions.includes('awards.read') ?? false,
+    enabled: can('awards.read'),
   });
+
   const publish = useMutation({
-    mutationFn: (id: string) =>
-      apiClient.post(`/evaluations/matrices/${id}/publish`, {}, { headers: trustedHeaders }),
-    onSuccess: async () => queryClient.invalidateQueries({ queryKey: ['evaluation-matrices'] }),
+    mutationFn: (matrix: Matrix) =>
+      apiClient.post(`/evaluations/matrices/${matrix.id}/publish`, {}, { headers: trustedHeaders }),
+    onSuccess: async (_response, matrix) => {
+      setToPublish(null);
+      notify(`Matriz «${matrix.name}» publicada; ${matrix.auction.code} pasa a evaluación.`);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['evaluation-matrices'] }),
+        queryClient.invalidateQueries({ queryKey: ['auctions'] }),
+        queryClient.invalidateQueries({ queryKey: ['bids'] }),
+      ]);
+    },
   });
   const approve = useMutation({
-    mutationFn: (id: string) =>
+    mutationFn: ({ award, reason }: { award: Award; reason: string }) =>
       apiClient.post(
-        `/evaluations/awards/${id}/approve`,
-        { reason: 'Aprobación formal conforme al expediente de evaluación.' },
+        `/evaluations/awards/${award.id}/approve`,
+        { reason },
         { headers: trustedHeaders },
       ),
-    onSuccess: async () => queryClient.invalidateQueries({ queryKey: ['awards'] }),
-  });
-  const createMatrix = useMutation({
-    mutationFn: () =>
-      apiClient.post(
-        '/evaluations/matrices',
-        {
-          auctionId: matrixForm.auctionId,
-          name: matrixForm.name,
-          criteria: [
-            {
-              code: 'TECHNICAL',
-              title: matrixForm.technicalTitle,
-              type: 'TECNICA',
-              weight: 0.5,
-              maximumScore: 100,
-              sortOrder: 1,
-            },
-            {
-              code: 'FINANCIAL',
-              title: matrixForm.financialTitle,
-              type: 'FINANCIERA',
-              weight: 0.5,
-              maximumScore: 100,
-              sortOrder: 2,
-            },
-          ],
-        },
-        { headers: trustedHeaders },
-      ),
-    onSuccess: async () => {
-      setMatrixOpen(false);
-      await queryClient.invalidateQueries({ queryKey: ['evaluation-matrices'] });
+    onSuccess: async (_response, { award }) => {
+      setToApprove(null);
+      notify(`Adjudicación ${award.resolutionNumber} aprobada.`);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['awards'] }),
+        queryClient.invalidateQueries({ queryKey: ['auctions'] }),
+        queryClient.invalidateQueries({ queryKey: ['bids'] }),
+      ]);
     },
   });
-  const selectedMatrix = matrices.data?.find((item) => item.id === evaluationForm.matrixId);
-  const selectedCriteria =
-    selectedMatrix?.criteria.filter((item) => item.type === evaluationForm.type) ?? [];
-  const submitEvaluation = useMutation({
-    mutationFn: () =>
-      apiClient.post(
-        '/evaluations',
-        {
-          ...evaluationForm,
-          scores: selectedCriteria.map((criterion) => ({
-            criterionId: criterion.id,
-            score: scores[criterion.id] ?? '',
-          })),
-        },
-        { headers: trustedHeaders },
-      ),
-    onSuccess: async () => {
-      setEvaluationOpen(false);
-      await queryClient.invalidateQueries({ queryKey: ['evaluations'] });
-    },
-  });
-  const createAward = useMutation({
-    mutationFn: () => apiClient.post('/evaluations/awards', awardForm, { headers: trustedHeaders }),
-    onSuccess: async () => {
-      setAwardOpen(false);
-      await queryClient.invalidateQueries({ queryKey: ['awards'] });
-    },
-  });
-  const error =
-    matrices.error ||
-    evaluations.error ||
-    awards.error ||
-    publish.error ||
-    approve.error ||
-    createMatrix.error ||
-    submitEvaluation.error ||
-    createAward.error;
+
+  const counts = [
+    matrices.data?.length,
+    evaluations.data?.pagination.total,
+    can('awards.read') ? awards.data?.length : undefined,
+  ];
+  const tabLabel = (label: string, count: number | undefined) =>
+    count === undefined ? label : `${label} (${count})`;
 
   return (
     <Stack spacing={3}>
       <PageHeader
         title="Evaluación y adjudicación"
-        description="Matrices ponderadas, evaluación separada y decisión formal trazable."
+        description="Matrices ponderadas, evaluación técnica y financiera separada y decisión formal trazable."
       />
-      {error && <Alert severity="error">{getApiErrorMessage(error)}</Alert>}
       <Card>
-        <Tabs value={tab} onChange={(_, value: number) => setTab(value)}>
-          <Tab label="Matrices" />
-          <Tab label="Evaluaciones" />
-          <Tab label="Adjudicaciones" />
+        <Tabs
+          value={tab}
+          onChange={(_, value: number) => setTab(value)}
+          variant="scrollable"
+          allowScrollButtonsMobile
+          aria-label="Secciones de evaluación"
+        >
+          <Tab label={tabLabel('Matrices', counts[0])} />
+          <Tab label={tabLabel('Evaluaciones', counts[1])} />
+          {can('awards.read') && <Tab label={tabLabel('Adjudicaciones', counts[2])} />}
         </Tabs>
       </Card>
-      {(matrices.isLoading || evaluations.isLoading || awards.isLoading) && <CircularProgress />}
+
       {tab === 0 && (
         <Stack spacing={2}>
-          {user?.permissions.includes('evaluations.manage') && (
+          {can('evaluations.manage') && (
             <Box>
-              <Button variant="contained" onClick={() => setMatrixOpen(true)}>
+              <Button
+                variant="contained"
+                startIcon={<AddOutlined />}
+                onClick={() => setDialog('matrix')}
+              >
                 Nueva matriz
               </Button>
             </Box>
           )}
-          {matrices.data?.map((item) => (
-            <Card key={item.id} sx={{ p: 2.5 }}>
-              <Stack direction={{ xs: 'column', sm: 'row' }} justifyContent="space-between" gap={2}>
-                <Box>
-                  <Stack direction="row" spacing={1}>
-                    <Typography fontWeight={800}>{item.name}</Typography>
-                    <Chip size="small" label={item.status} />
-                  </Stack>
-                  <Typography color="text.secondary">
-                    {item.auction.code} · versión {item.versionNumber} · {item.criteria.length}{' '}
-                    criterios
-                  </Typography>
-                </Box>
-                {item.status === 'BORRADOR' && user?.permissions.includes('evaluations.manage') && (
-                  <Button startIcon={<PublishOutlined />} onClick={() => publish.mutate(item.id)}>
-                    Publicar
-                  </Button>
-                )}
-              </Stack>
-            </Card>
-          ))}
+          {matrices.isLoading ? (
+            <LoadingState label="Cargando matrices" />
+          ) : matrices.isError ? (
+            <ErrorState error={matrices.error} onRetry={() => void matrices.refetch()} />
+          ) : matrices.data?.length === 0 ? (
+            <EmptyState
+              title="Sin matrices de evaluación"
+              description="Las matrices se crean para subastas cerradas y definen los criterios técnicos y financieros."
+            />
+          ) : (
+            matrices.data?.map((item) => (
+              <Card key={item.id} sx={{ p: 2.5 }}>
+                <Stack
+                  direction={{ xs: 'column', sm: 'row' }}
+                  justifyContent="space-between"
+                  gap={2}
+                >
+                  <Box minWidth={0}>
+                    <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
+                      <Typography component="h2" variant="subtitle1" fontWeight={800}>
+                        {item.name}
+                      </Typography>
+                      <Chip
+                        size="small"
+                        color={matrixStatusTone(item.status)}
+                        label={matrixStatusLabels[item.status] ?? item.status}
+                      />
+                    </Stack>
+                    <Typography color="text.secondary">
+                      {item.auction.code} · {item.auction.title} · versión {item.versionNumber}
+                    </Typography>
+                    <Typography variant="body2" color="text.secondary">
+                      {item.criteria
+                        .map(
+                          (criterion) =>
+                            `${criterion.title} (${evaluationTypeLabels[criterion.type]}, ${percent(criterion.weight)})`,
+                        )
+                        .join(' · ')}
+                    </Typography>
+                    {item.publishedAt && (
+                      <Typography variant="caption" color="text.secondary">
+                        Publicada {formatDateTime(item.publishedAt)}
+                      </Typography>
+                    )}
+                  </Box>
+                  {item.status === 'BORRADOR' && can('evaluations.manage') && (
+                    <Box flexShrink={0}>
+                      <Button
+                        startIcon={<PublishOutlined />}
+                        onClick={() => {
+                          publish.reset();
+                          setToPublish(item);
+                        }}
+                      >
+                        Publicar
+                      </Button>
+                    </Box>
+                  )}
+                </Stack>
+              </Card>
+            ))
+          )}
         </Stack>
       )}
+
       {tab === 1 && (
         <Stack spacing={2}>
-          {user?.permissions.includes('evaluations.submit') && (
+          {can('evaluations.submit') && (
             <Box>
-              <Button variant="contained" onClick={() => setEvaluationOpen(true)}>
+              <Button
+                variant="contained"
+                startIcon={<GavelOutlined />}
+                onClick={() => setDialog('evaluation')}
+              >
                 Registrar evaluación
               </Button>
             </Box>
           )}
-          {evaluations.data?.map((item) => (
-            <Card key={item.id} sx={{ p: 2.5 }}>
-              <Stack direction="row" justifyContent="space-between">
-                <Box>
-                  <Typography fontWeight={800}>{item.bid.projectName}</Typography>
-                  <Typography color="text.secondary">
-                    {item.bid.auction.code} · {item.bid.organization.legalName} · {item.type}
-                  </Typography>
-                  <Typography variant="caption">
-                    Evaluador: {item.evaluator.firstName} {item.evaluator.lastName}
-                  </Typography>
-                </Box>
-                <Chip color="primary" label={`${Number(item.totalScore).toFixed(2)} puntos`} />
-              </Stack>
-            </Card>
-          ))}
+          {evaluations.isLoading ? (
+            <LoadingState label="Cargando evaluaciones" />
+          ) : evaluations.isError ? (
+            <ErrorState error={evaluations.error} onRetry={() => void evaluations.refetch()} />
+          ) : evaluations.data?.data.length === 0 ? (
+            <EmptyState
+              title="Sin evaluaciones registradas"
+              description="Las evaluaciones se registran sobre ofertas en evaluación con una matriz publicada."
+            />
+          ) : (
+            <>
+              {evaluations.data?.data.map((item) => (
+                <Card key={item.id} sx={{ p: 2.5 }}>
+                  <Stack
+                    direction={{ xs: 'column', sm: 'row' }}
+                    justifyContent="space-between"
+                    gap={1.5}
+                  >
+                    <Box minWidth={0}>
+                      <Typography component="h2" variant="subtitle1" fontWeight={800}>
+                        {item.bid.projectName}
+                      </Typography>
+                      <Typography color="text.secondary">
+                        {item.bid.auction.code} · {item.bid.organization.legalName} · Evaluación{' '}
+                        {evaluationTypeLabels[item.type].toLowerCase()}
+                      </Typography>
+                      <Typography variant="caption" color="text.secondary">
+                        {item.evaluator.firstName} {item.evaluator.lastName} ·{' '}
+                        {formatDateTime(item.submittedAt)}
+                      </Typography>
+                    </Box>
+                    <Box flexShrink={0}>
+                      <Chip
+                        color="primary"
+                        variant="outlined"
+                        label={`${formatNumber(item.totalScore)} puntos`}
+                      />
+                    </Box>
+                  </Stack>
+                </Card>
+              ))}
+              <TablePagination
+                component="div"
+                count={evaluations.data?.pagination.total ?? 0}
+                page={page}
+                rowsPerPage={pageSize}
+                rowsPerPageOptions={[10, 20, 50]}
+                onPageChange={(_, value: number) => setPage(value)}
+                onRowsPerPageChange={(event) => {
+                  setPageSize(Number(event.target.value));
+                  setPage(0);
+                }}
+                labelRowsPerPage="Por página"
+                labelDisplayedRows={({ from, to, count }) => `${from}–${to} de ${count}`}
+              />
+            </>
+          )}
         </Stack>
       )}
-      {tab === 2 && (
+
+      {tab === 2 && can('awards.read') && (
         <Stack spacing={2}>
-          {user?.permissions.includes('awards.manage') && (
+          {can('awards.manage') && (
             <Box>
-              <Button variant="contained" onClick={() => setAwardOpen(true)}>
+              <Button
+                variant="contained"
+                startIcon={<AddOutlined />}
+                onClick={() => setDialog('award')}
+              >
                 Nueva adjudicación
               </Button>
             </Box>
           )}
-          {awards.data?.map((item) => (
-            <Card key={item.id} sx={{ p: 2.5 }}>
-              <Stack direction={{ xs: 'column', sm: 'row' }} justifyContent="space-between" gap={2}>
-                <Box>
-                  <Stack direction="row" spacing={1}>
-                    <Typography fontWeight={800}>{item.resolutionNumber}</Typography>
-                    <Chip size="small" label={item.status} />
-                  </Stack>
-                  <Typography color="text.secondary">
-                    {item.auction.code} · {item.bid.projectName} · {item.bid.organization.legalName}
-                  </Typography>
-                  <Typography>
-                    {String(item.awardedCapacityMw)} MW · {String(item.awardedPrice)}
-                  </Typography>
-                </Box>
-                {item.status === 'BORRADOR' && user?.permissions.includes('awards.approve') && (
-                  <Button
-                    startIcon={<CheckCircleOutlined />}
-                    onClick={() => approve.mutate(item.id)}
-                  >
-                    Aprobar
-                  </Button>
-                )}
-              </Stack>
-            </Card>
-          ))}
+          {awards.isLoading ? (
+            <LoadingState label="Cargando adjudicaciones" />
+          ) : awards.isError ? (
+            <ErrorState error={awards.error} onRetry={() => void awards.refetch()} />
+          ) : awards.data?.length === 0 ? (
+            <EmptyState
+              title="Sin adjudicaciones"
+              description="Una adjudicación se propone sobre una oferta con evaluación técnica y financiera enviadas."
+            />
+          ) : (
+            awards.data?.map((item) => (
+              <Card key={item.id} sx={{ p: 2.5 }}>
+                <Stack
+                  direction={{ xs: 'column', sm: 'row' }}
+                  justifyContent="space-between"
+                  gap={2}
+                >
+                  <Box minWidth={0}>
+                    <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
+                      <Typography component="h2" variant="subtitle1" fontWeight={800}>
+                        {item.resolutionNumber}
+                      </Typography>
+                      <Chip
+                        size="small"
+                        color={awardStatusTone(item.status)}
+                        label={awardStatusLabels[item.status] ?? item.status}
+                      />
+                    </Stack>
+                    <Typography color="text.secondary">
+                      {item.auction.code} · {item.bid.projectName} ·{' '}
+                      {item.bid.organization.legalName}
+                    </Typography>
+                    <Typography>
+                      {formatUnit(item.awardedCapacityMw, 'MW')} ·{' '}
+                      {formatMoney(item.awardedPrice, item.bid.currencyCode ?? 'USD')}/MWh
+                    </Typography>
+                    {item.approvedAt && (
+                      <Typography variant="caption" color="text.secondary">
+                        Aprobada {formatDateTime(item.approvedAt)}
+                        {item.approvedBy
+                          ? ` por ${item.approvedBy.firstName} ${item.approvedBy.lastName}`
+                          : ''}
+                      </Typography>
+                    )}
+                  </Box>
+                  {item.status === 'BORRADOR' && can('awards.approve') && (
+                    <Box flexShrink={0}>
+                      <Button
+                        startIcon={<CheckCircleOutlined />}
+                        onClick={() => {
+                          approve.reset();
+                          setToApprove(item);
+                        }}
+                      >
+                        Aprobar
+                      </Button>
+                    </Box>
+                  )}
+                </Stack>
+              </Card>
+            ))
+          )}
         </Stack>
       )}
-      <Dialog open={matrixOpen} onClose={() => setMatrixOpen(false)} fullWidth maxWidth="sm">
-        <DialogTitle>Nueva matriz de evaluación</DialogTitle>
-        <DialogContent>
-          <Stack spacing={2} mt={1}>
-            <TextField
-              required
-              label="ID de subasta cerrada"
-              value={matrixForm.auctionId}
-              onChange={(event) =>
-                setMatrixForm((current) => ({ ...current, auctionId: event.target.value }))
-              }
+
+      <MatrixDialog
+        open={dialog === 'matrix'}
+        onClose={() => setDialog(null)}
+        onCreated={(name) => {
+          setDialog(null);
+          notify(`Matriz «${name}» creada como borrador.`);
+          void queryClient.invalidateQueries({ queryKey: ['evaluation-matrices'] });
+        }}
+      />
+      <EvaluationDialog
+        open={dialog === 'evaluation'}
+        matrices={matrices.data ?? []}
+        onClose={() => setDialog(null)}
+        onSubmitted={(projectName) => {
+          setDialog(null);
+          notify(`Evaluación de ${projectName} enviada.`);
+          void queryClient.invalidateQueries({ queryKey: ['evaluations'] });
+        }}
+      />
+      <AwardDialog
+        open={dialog === 'award'}
+        onClose={() => setDialog(null)}
+        onCreated={(resolution) => {
+          setDialog(null);
+          notify(`Adjudicación ${resolution} registrada, pendiente de aprobación.`);
+          void queryClient.invalidateQueries({ queryKey: ['awards'] });
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(toPublish)}
+        title={`Publicar la matriz «${toPublish?.name ?? ''}»`}
+        description="Al publicarla se archiva la versión publicada anterior de esta subasta, la subasta pasa a «En evaluación» y sus ofertas enviadas quedan en evaluación. No se puede deshacer."
+        summary={
+          toPublish && (
+            <SummaryList
+              items={[
+                ['Subasta', `${toPublish.auction.code} · ${toPublish.auction.title}`],
+                ['Versión', String(toPublish.versionNumber)],
+                [
+                  'Criterios',
+                  toPublish.criteria
+                    .map((criterion) => `${criterion.title} (${percent(criterion.weight)})`)
+                    .join(' · '),
+                ],
+              ]}
             />
-            <TextField
-              required
-              label="Nombre de matriz"
-              value={matrixForm.name}
-              onChange={(event) =>
-                setMatrixForm((current) => ({ ...current, name: event.target.value }))
-              }
+          )
+        }
+        confirmLabel="Publicar matriz"
+        pending={publish.isPending}
+        error={publish.error}
+        onConfirm={() => toPublish && publish.mutate(toPublish)}
+        onClose={() => setToPublish(null)}
+      />
+      <ConfirmDialog
+        open={Boolean(toApprove)}
+        title={`Aprobar la adjudicación ${toApprove?.resolutionNumber ?? ''}`}
+        description="La aprobación es definitiva: la oferta queda adjudicada, las demás ofertas en evaluación de la subasta pasan a «No seleccionada» y la subasta a «Adjudicada»."
+        summary={
+          toApprove && (
+            <SummaryList
+              items={[
+                ['Subasta', `${toApprove.auction.code} · ${toApprove.auction.title}`],
+                ['Oferta', toApprove.bid.projectName],
+                ['Empresa', toApprove.bid.organization.legalName],
+                ['Capacidad', formatUnit(toApprove.awardedCapacityMw, 'MW')],
+                [
+                  'Precio',
+                  `${formatMoney(toApprove.awardedPrice, toApprove.bid.currencyCode ?? 'USD')}/MWh`,
+                ],
+                ['Justificación', toApprove.justification],
+              ]}
             />
-            <TextField
-              required
-              label="Criterio técnico (50%)"
-              value={matrixForm.technicalTitle}
-              onChange={(event) =>
-                setMatrixForm((current) => ({ ...current, technicalTitle: event.target.value }))
-              }
-            />
-            <TextField
-              required
-              label="Criterio financiero (50%)"
-              value={matrixForm.financialTitle}
-              onChange={(event) =>
-                setMatrixForm((current) => ({ ...current, financialTitle: event.target.value }))
-              }
-            />
-          </Stack>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setMatrixOpen(false)}>Cancelar</Button>
-          <Button
-            variant="contained"
-            disabled={createMatrix.isPending}
-            onClick={() => createMatrix.mutate()}
-          >
-            Crear matriz
-          </Button>
-        </DialogActions>
-      </Dialog>
-      <Dialog
-        open={evaluationOpen}
-        onClose={() => setEvaluationOpen(false)}
-        fullWidth
-        maxWidth="sm"
-      >
-        <DialogTitle>Registrar evaluación</DialogTitle>
-        <DialogContent>
-          <Stack spacing={2} mt={1}>
-            <FormControl>
-              <InputLabel>Matriz publicada</InputLabel>
-              <Select
-                label="Matriz publicada"
-                value={evaluationForm.matrixId}
-                onChange={(event) => {
-                  setEvaluationForm((current) => ({ ...current, matrixId: event.target.value }));
-                  setScores({});
-                }}
-              >
-                {matrices.data
-                  ?.filter((item) => item.status === 'PUBLICADA')
-                  .map((item) => (
-                    <MenuItem key={item.id} value={item.id}>
-                      {item.auction.code} · {item.name}
-                    </MenuItem>
-                  ))}
-              </Select>
-            </FormControl>
-            <TextField
-              required
-              label="ID de oferta"
-              value={evaluationForm.bidId}
-              onChange={(event) =>
-                setEvaluationForm((current) => ({ ...current, bidId: event.target.value }))
-              }
-            />
-            <FormControl>
-              <InputLabel>Tipo</InputLabel>
-              <Select
-                label="Tipo"
-                value={evaluationForm.type}
-                onChange={(event) => {
-                  setEvaluationForm((current) => ({ ...current, type: event.target.value }));
-                  setScores({});
-                }}
-              >
-                <MenuItem value="TECNICA">Técnica</MenuItem>
-                <MenuItem value="FINANCIERA">Financiera</MenuItem>
-              </Select>
-            </FormControl>
-            {selectedCriteria.map((criterion) => (
-              <TextField
-                key={criterion.id}
-                required
-                type="number"
-                label={`${criterion.title} (máx. ${String(criterion.maximumScore)})`}
-                value={scores[criterion.id] ?? ''}
-                onChange={(event) =>
-                  setScores((current) => ({ ...current, [criterion.id]: event.target.value }))
-                }
-              />
-            ))}
-            <TextField
-              label="Comentarios"
-              multiline
-              value={evaluationForm.comments}
-              onChange={(event) =>
-                setEvaluationForm((current) => ({ ...current, comments: event.target.value }))
-              }
-            />
-          </Stack>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setEvaluationOpen(false)}>Cancelar</Button>
-          <Button
-            variant="contained"
-            disabled={!selectedCriteria.length || submitEvaluation.isPending}
-            onClick={() => submitEvaluation.mutate()}
-          >
-            Enviar evaluación
-          </Button>
-        </DialogActions>
-      </Dialog>
-      <Dialog open={awardOpen} onClose={() => setAwardOpen(false)} fullWidth maxWidth="sm">
-        <DialogTitle>Nueva adjudicación</DialogTitle>
-        <DialogContent>
-          <Stack spacing={2} mt={1}>
-            {Object.entries(awardForm).map(([key, value]) => (
-              <TextField
-                key={key}
-                required
-                label={
-                  (
-                    {
-                      bidId: 'ID de oferta evaluada',
-                      resolutionNumber: 'Número de resolución',
-                      awardedPrice: 'Precio adjudicado',
-                      awardedCapacityMw: 'Capacidad adjudicada MW',
-                      justification: 'Justificación',
-                    } as Record<string, string>
-                  )[key]
-                }
-                multiline={key === 'justification'}
-                value={value}
-                onChange={(event) =>
-                  setAwardForm((current) => ({ ...current, [key]: event.target.value }))
-                }
-              />
-            ))}
-          </Stack>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setAwardOpen(false)}>Cancelar</Button>
-          <Button
-            variant="contained"
-            disabled={createAward.isPending}
-            onClick={() => createAward.mutate()}
-          >
-            Crear adjudicación
-          </Button>
-        </DialogActions>
-      </Dialog>
+          )
+        }
+        confirmLabel="Aprobar adjudicación"
+        reason={{
+          label: 'Fundamento de la aprobación',
+          minLength: 10,
+          helper: 'Mínimo 10 caracteres. Queda en el expediente y en la auditoría.',
+        }}
+        pending={approve.isPending}
+        error={approve.error}
+        onConfirm={(reason) => toApprove && approve.mutate({ award: toApprove, reason: reason! })}
+        onClose={() => setToApprove(null)}
+      />
     </Stack>
   );
 }

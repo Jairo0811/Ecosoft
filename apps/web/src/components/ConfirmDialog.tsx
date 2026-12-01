@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from 'react';
+import { Children, useEffect, useId, useState, type ReactNode } from 'react';
 import {
   Alert,
   Button,
@@ -30,6 +30,10 @@ interface ConfirmDialogProps {
   /** Destructive actions use the error color and never get initial focus. */
   destructive?: boolean | undefined;
   reason?: ReasonField | undefined;
+  /** Extra inputs the action needs (e.g. a signature date), rendered before the reason. */
+  children?: ReactNode | undefined;
+  /** Keeps the confirm button disabled while those extra inputs are incomplete. */
+  confirmDisabled?: boolean | undefined;
   pending?: boolean;
   error?: unknown;
   onConfirm: (reason?: string) => void;
@@ -49,6 +53,8 @@ export function ConfirmDialog({
   confirmLabel,
   destructive = false,
   reason,
+  children,
+  confirmDisabled = false,
   pending = false,
   error,
   onConfirm,
@@ -66,11 +72,12 @@ export function ConfirmDialog({
     }
   }, [open]);
 
+  const hasExtraFields = Children.toArray(children).length > 0;
   const trimmed = value.trim();
   const reasonInvalid = Boolean(reason) && trimmed.length < (reason?.minLength ?? 0);
   const submit = () => {
     setTouched(true);
-    if (pending || reasonInvalid) return;
+    if (pending || reasonInvalid || confirmDisabled) return;
     onConfirm(reason ? trimmed : undefined);
   };
 
@@ -91,6 +98,7 @@ export function ConfirmDialog({
           </DialogContentText>
         )}
         {summary}
+        {children}
         {reason && (
           <TextField
             label={reason.label}
@@ -101,8 +109,8 @@ export function ConfirmDialog({
             fullWidth
             multiline
             minRows={3}
-            autoFocus
-            sx={{ mt: summary ? 2.5 : 0 }}
+            autoFocus={!hasExtraFields}
+            sx={{ mt: summary || hasExtraFields ? 2.5 : 0 }}
             error={touched && reasonInvalid}
             helperText={
               touched && reasonInvalid
@@ -127,7 +135,7 @@ export function ConfirmDialog({
           variant="contained"
           color={destructive ? 'error' : 'primary'}
           onClick={submit}
-          disabled={pending || (touched && reasonInvalid)}
+          disabled={pending || confirmDisabled || (touched && reasonInvalid)}
           aria-busy={pending}
           startIcon={
             pending ? <CircularProgress size={16} color="inherit" aria-hidden /> : undefined
