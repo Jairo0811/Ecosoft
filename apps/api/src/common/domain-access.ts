@@ -1,18 +1,10 @@
-import type { SessionUser } from '@ecosoft/shared';
+import { institutionalRoles, type SessionUser } from '@ecosoft/shared';
 import { AppError } from './app-error';
 
-const institutionalRoles = new Set([
-  'SUPER_ADMIN',
-  'CNE_ADMIN',
-  'AUCTION_MANAGER',
-  'TECHNICAL_EVALUATOR',
-  'FINANCIAL_EVALUATOR',
-  'REGULATORY_SUPERVISOR',
-  'AUDITOR',
-]);
+const institutionalRoleSet: ReadonlySet<string> = new Set(institutionalRoles);
 
 export const hasInstitutionalAccess = (actor: SessionUser): boolean =>
-  actor.roles.some((role) => institutionalRoles.has(role));
+  actor.roles.some((role) => institutionalRoleSet.has(role));
 
 export const requireOrganization = (actor: SessionUser): string => {
   if (!actor.organizationId) {

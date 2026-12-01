@@ -26,7 +26,7 @@ import {
   Typography,
 } from '@mui/material';
 import { AddOutlined, GavelOutlined, SearchOutlined, TuneOutlined } from '@mui/icons-material';
-import { auctionStatuses, type AuctionStatus } from '@ecosoft/shared';
+import { auctionStatuses, auctionTransitions, type AuctionStatus } from '@ecosoft/shared';
 import { apiClient } from '../api/client';
 import { getApiErrorMessage } from '../api/errors';
 import { useAuth } from '../auth/AuthContext';
@@ -120,16 +120,6 @@ const transitionDone: Record<AuctionStatus, string> = {
   ADJUDICADA: 'marcada como adjudicada',
   CANCELADA: 'cancelada',
   FINALIZADA: 'finalizada',
-};
-/** Mirrors apps/api auction-state.ts; the API remains the authority on transitions. */
-const nextStatuses: Partial<Record<AuctionStatus, AuctionStatus[]>> = {
-  BORRADOR: ['PROGRAMADA', 'PUBLICADA', 'CANCELADA'],
-  PROGRAMADA: ['PUBLICADA', 'CANCELADA'],
-  PUBLICADA: ['ABIERTA', 'CANCELADA'],
-  ABIERTA: ['CERRADA', 'CANCELADA'],
-  CERRADA: ['EN_EVALUACION', 'CANCELADA'],
-  EN_EVALUACION: ['ADJUDICADA', 'CANCELADA'],
-  ADJUDICADA: ['FINALIZADA'],
 };
 const emptyForm = {
   code: '',
@@ -485,7 +475,7 @@ export function AuctionsPage() {
                             </>
                           )}
                         {canPublish &&
-                          nextStatuses[auction.status]?.map((next) => (
+                          auctionTransitions[auction.status].map((next) => (
                             <Button
                               key={next}
                               size="small"

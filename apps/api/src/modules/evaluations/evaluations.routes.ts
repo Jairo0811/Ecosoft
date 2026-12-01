@@ -76,6 +76,7 @@ const awardSelect = {
     select: {
       projectName: true,
       organizationId: true,
+      currencyCode: true,
       organization: { select: { legalName: true } },
     },
   },

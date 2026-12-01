@@ -185,3 +185,49 @@ export type RegulationScopeType = (typeof regulationScopeTypes)[number];
 
 export const notificationSeverities = ['INFO', 'WARNING', 'CRITICAL'] as const;
 export type NotificationSeverity = (typeof notificationSeverities)[number];
+
+/**
+ * Lifecycle transitions enforced by the API (assert*Transition) and offered by the web client.
+ * One table for both, so the interface never proposes a change the API rejects or hides one it
+ * allows. The API remains the authority: it also checks permissions and business rules.
+ */
+export const auctionTransitions: Readonly<Record<AuctionStatus, readonly AuctionStatus[]>> = {
+  BORRADOR: ['PROGRAMADA', 'PUBLICADA', 'CANCELADA'],
+  PROGRAMADA: ['PUBLICADA', 'CANCELADA'],
+  PUBLICADA: ['ABIERTA', 'CANCELADA'],
+  ABIERTA: ['CERRADA', 'CANCELADA'],
+  CERRADA: ['EN_EVALUACION', 'CANCELADA'],
+  EN_EVALUACION: ['ADJUDICADA', 'CANCELADA'],
+  ADJUDICADA: ['FINALIZADA'],
+  CANCELADA: [],
+  FINALIZADA: [],
+};
+
+export const projectTransitions: Readonly<Record<ProjectStatus, readonly ProjectStatus[]>> = {
+  PROPUESTO: ['EN_DESARROLLO', 'SUSPENDIDO'],
+  EN_DESARROLLO: ['EN_CONSTRUCCION', 'SUSPENDIDO'],
+  EN_CONSTRUCCION: ['OPERATIVO', 'SUSPENDIDO'],
+  OPERATIVO: ['SUSPENDIDO', 'FINALIZADO'],
+  SUSPENDIDO: ['EN_DESARROLLO', 'EN_CONSTRUCCION', 'OPERATIVO', 'FINALIZADO'],
+  FINALIZADO: [],
+};
+
+export const contractTransitions: Readonly<Record<ContractStatus, readonly ContractStatus[]>> = {
+  BORRADOR: ['PENDIENTE_FIRMA', 'CANCELADO'],
+  PENDIENTE_FIRMA: ['VIGENTE', 'CANCELADO'],
+  VIGENTE: ['SUSPENDIDO', 'VENCIDO', 'CANCELADO'],
+  SUSPENDIDO: ['VIGENTE', 'CANCELADO'],
+  VENCIDO: [],
+  CANCELADO: [],
+};
+
+/** Roles with installation-wide (non organization-scoped) access to domain data. */
+export const institutionalRoles = [
+  'SUPER_ADMIN',
+  'CNE_ADMIN',
+  'AUCTION_MANAGER',
+  'TECHNICAL_EVALUATOR',
+  'FINANCIAL_EVALUATOR',
+  'REGULATORY_SUPERVISOR',
+  'AUDITOR',
+] as const;
