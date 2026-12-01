@@ -1,353 +1,482 @@
-import { AddOutlined, AutorenewOutlined } from '@mui/icons-material';
+import { useState } from 'react';
 import {
-  Alert,
+  contractTransitions,
+  projectTransitions,
+  type ContractStatus,
+  type ProjectStatus,
+} from '@ecosoft/shared';
+import { AddOutlined } from '@mui/icons-material';
+import {
   Box,
   Button,
   Card,
   Chip,
-  Dialog,
-  DialogActions,
-  DialogContent,
-  DialogTitle,
   Stack,
   Tab,
+  TablePagination,
   Tabs,
   TextField,
   Typography,
 } from '@mui/material';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState, type FormEvent } from 'react';
 import { apiClient } from '../api/client';
-import { getApiErrorMessage } from '../api/errors';
 import { useAuth } from '../auth/AuthContext';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { useNotify } from '../components/Feedback';
+import { EmptyState, ErrorState, LoadingState, PageHeader } from '../components/PageState';
+import { SummaryList } from '../components/SummaryList';
+import { formatCalendarDate, formatMoney, formatTechnology, formatUnit } from '../utils/format';
+import { ContractDialog } from './contracts/ContractDialog';
+import type { Contract, Project } from './contracts/model';
+import { ProjectDialog } from './contracts/ProjectDialog';
+import {
+  calendarDateToIso,
+  contractStatusLabels,
+  contractStatusTone,
+  contractTransitionPermission,
+  contractTransitionVerb,
+  isIrreversible,
+  projectStatusLabels,
+  projectStatusTone,
+  projectTransitionVerb,
+  todayInput,
+} from './lifecycle';
+import { trustedHeaders, type Paginated } from './offers/model';
 
-interface Project {
-  id: string;
-  name: string;
-  status: string;
-  renewableTechnologyCode: string;
-  province: string;
-  municipality: string;
-  installedCapacityMw: string;
-  contractedCapacityMw: string;
-  organization: { legalName: string };
-}
-interface Contract {
-  id: string;
-  contractNumber: string;
-  status: string;
-  capacityMw: string;
-  price: string;
-  currencyCode: string;
-  startDate: string;
-  endDate: string;
-  project: { name: string };
-  organization: { legalName: string };
-}
-interface ListResponse<T> {
-  data: T[];
-  pagination: { total: number };
-}
-const trustedHeaders = { 'X-Requested-With': 'EcoSoftWeb' };
-const nextProjectStatus: Record<string, string | undefined> = {
-  PROPUESTO: 'EN_DESARROLLO',
-  EN_DESARROLLO: 'EN_CONSTRUCCION',
-  EN_CONSTRUCCION: 'OPERATIVO',
-  OPERATIVO: 'SUSPENDIDO',
-  SUSPENDIDO: 'OPERATIVO',
-};
-const nextContractStatus: Record<string, string | undefined> = {
-  BORRADOR: 'PENDIENTE_FIRMA',
-  PENDIENTE_FIRMA: 'VIGENTE',
-  VIGENTE: 'SUSPENDIDO',
-  SUSPENDIDO: 'VIGENTE',
-};
+type Pending =
+  | { kind: 'project'; item: Project; next: ProjectStatus }
+  | { kind: 'contract'; item: Contract; next: ContractStatus };
+
+const pagination = (
+  total: number,
+  page: number,
+  pageSize: number,
+  setPage: (value: number) => void,
+  setPageSize: (value: number) => void,
+) => (
+  <TablePagination
+    component="div"
+    count={total}
+    page={page}
+    rowsPerPage={pageSize}
+    rowsPerPageOptions={[10, 20, 50]}
+    onPageChange={(_, value: number) => setPage(value)}
+    onRowsPerPageChange={(event) => {
+      setPageSize(Number(event.target.value));
+      setPage(0);
+    }}
+    labelRowsPerPage="Por página"
+    labelDisplayedRows={({ from, to, count }) => `${from}–${to} de ${count}`}
+  />
+);
 
 export function ContractsProjectsPage() {
   const { user } = useAuth();
+  const can = (permission: string) => Boolean(user?.permissions.includes(permission));
+  const notify = useNotify();
   const queryClient = useQueryClient();
   const [tab, setTab] = useState(0);
-  const [open, setOpen] = useState(false);
-  const [contractOpen, setContractOpen] = useState(false);
-  const [project, setProject] = useState({
-    name: '',
-    renewableTechnologyCode: 'SOLAR',
-    province: '',
-    municipality: '',
-    installedCapacityMw: '',
-    estimatedOperationDate: '',
-  });
-  const [contract, setContract] = useState({
-    contractNumber: '',
-    awardId: '',
-    projectId: '',
-    startDate: '',
-    endDate: '',
-    price: '',
-    currencyCode: 'USD',
-    capacityMw: '',
-    committedEnergyMwh: '',
-    conditions: '',
-  });
+  const [projectPage, setProjectPage] = useState(0);
+  const [projectPageSize, setProjectPageSize] = useState(20);
+  const [contractPage, setContractPage] = useState(0);
+  const [contractPageSize, setContractPageSize] = useState(20);
+  const [dialog, setDialog] = useState<'project' | 'contract' | null>(null);
+  const [pending, setPending] = useState<Pending | null>(null);
+  const [extraDate, setExtraDate] = useState('');
+
   const projects = useQuery({
-    queryKey: ['projects'],
-    queryFn: () => apiClient.get<ListResponse<Project>>('/projects').then(({ data }) => data),
+    queryKey: ['projects', { page: projectPage, pageSize: projectPageSize }],
+    queryFn: () =>
+      apiClient
+        .get<Paginated<Project>>('/projects', {
+          params: { page: projectPage + 1, pageSize: projectPageSize },
+        })
+        .then(({ data }) => data),
+    placeholderData: (previous) => previous,
   });
   const contracts = useQuery({
-    queryKey: ['contracts'],
-    queryFn: () => apiClient.get<ListResponse<Contract>>('/contracts').then(({ data }) => data),
+    queryKey: ['contracts', { page: contractPage, pageSize: contractPageSize }],
+    queryFn: () =>
+      apiClient
+        .get<Paginated<Contract>>('/contracts', {
+          params: { page: contractPage + 1, pageSize: contractPageSize },
+        })
+        .then(({ data }) => data),
+    placeholderData: (previous) => previous,
   });
-  const create = useMutation({
-    mutationFn: () => apiClient.post('/projects', project, { headers: trustedHeaders }),
-    onSuccess: async () => {
-      setOpen(false);
-      await queryClient.invalidateQueries({ queryKey: ['projects'] });
-    },
-  });
+
   const transition = useMutation({
-    mutationFn: ({ id, status }: { id: string; status: string }) =>
-      apiClient.patch(
-        `/projects/${id}/status`,
-        { status, reason: 'Actualización del ciclo de vida conforme al seguimiento del proyecto.' },
-        { headers: trustedHeaders },
-      ),
-    onSuccess: async () => queryClient.invalidateQueries({ queryKey: ['projects'] }),
-  });
-  const createContract = useMutation({
-    mutationFn: () => apiClient.post('/contracts', contract, { headers: trustedHeaders }),
-    onSuccess: async () => {
-      setContractOpen(false);
-      await queryClient.invalidateQueries({ queryKey: ['contracts'] });
+    mutationFn: ({ target, reason }: { target: Pending; reason: string }): Promise<unknown> =>
+      target.kind === 'project'
+        ? apiClient.patch(
+            `/projects/${target.item.id}/status`,
+            {
+              status: target.next,
+              reason,
+              ...(target.next === 'OPERATIVO' && extraDate
+                ? { actualOperationDate: calendarDateToIso(extraDate) }
+                : {}),
+            },
+            { headers: trustedHeaders },
+          )
+        : apiClient.patch(
+            `/contracts/${target.item.id}/status`,
+            {
+              status: target.next,
+              reason,
+              ...(target.next === 'VIGENTE' && extraDate
+                ? { signatureDate: calendarDateToIso(extraDate) }
+                : {}),
+            },
+            { headers: trustedHeaders },
+          ),
+    onSuccess: async (_response, { target }) => {
+      setPending(null);
+      if (target.kind === 'project') {
+        notify(`Proyecto ${target.item.name}: ${projectStatusLabels[target.next].toLowerCase()}.`);
+        await queryClient.invalidateQueries({ queryKey: ['projects'] });
+      } else {
+        notify(
+          `Contrato ${target.item.contractNumber}: ${contractStatusLabels[target.next].toLowerCase()}.`,
+        );
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['contracts'] }),
+          // Activation changes the project's contracted capacity.
+          queryClient.invalidateQueries({ queryKey: ['projects'] }),
+        ]);
+      }
     },
   });
-  const transitionContract = useMutation({
-    mutationFn: ({ id, status }: { id: string; status: string }) =>
-      apiClient.patch(
-        `/contracts/${id}/status`,
-        {
-          status,
-          reason: 'Transición contractual autorizada conforme al expediente vigente.',
-          ...(status === 'VIGENTE' ? { signatureDate: new Date().toISOString() } : {}),
-        },
-        { headers: trustedHeaders },
-      ),
-    onSuccess: async () => queryClient.invalidateQueries({ queryKey: ['contracts'] }),
-  });
-  const error =
-    projects.error ||
-    contracts.error ||
-    create.error ||
-    transition.error ||
-    createContract.error ||
-    transitionContract.error;
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    create.mutate();
+
+  const open = (target: Pending) => {
+    transition.reset();
+    setExtraDate('');
+    setPending(target);
   };
-  const submitContract = (event: FormEvent) => {
-    event.preventDefault();
-    createContract.mutate();
-  };
+  // Activating needs a real signature date unless the contract already has one (reactivation).
+  const needsSignature =
+    pending?.kind === 'contract' && pending.next === 'VIGENTE' && !pending.item.signatureDate;
+  const irreversible = pending ? isIrreversible(pending.next) : false;
+
+  const totals = [projects.data?.pagination.total, contracts.data?.pagination.total];
 
   return (
     <Stack spacing={3}>
-      <Box>
-        <Typography variant="h3" fontSize={{ xs: 30, sm: 38 }}>
-          Proyectos y contratos PPA
-        </Typography>
-        <Typography color="text.secondary">
-          Seguimiento desde la adjudicación hasta la operación y vigencia contractual.
-        </Typography>
-      </Box>
-      {error && <Alert severity="error">{getApiErrorMessage(error)}</Alert>}
+      <PageHeader
+        title="Proyectos y contratos PPA"
+        description="Seguimiento desde la adjudicación hasta la operación y la vigencia contractual."
+      />
       <Card>
-        <Tabs value={tab} onChange={(_, value: number) => setTab(value)}>
-          <Tab label={`Proyectos (${projects.data?.pagination.total ?? 0})`} />
-          <Tab label={`Contratos (${contracts.data?.pagination.total ?? 0})`} />
+        <Tabs
+          value={tab}
+          onChange={(_, value: number) => setTab(value)}
+          aria-label="Proyectos y contratos"
+        >
+          <Tab label={totals[0] === undefined ? 'Proyectos' : `Proyectos (${totals[0]})`} />
+          <Tab label={totals[1] === undefined ? 'Contratos' : `Contratos (${totals[1]})`} />
         </Tabs>
       </Card>
+
       {tab === 0 && (
         <Stack spacing={2}>
-          {user?.permissions.includes('projects.manage') && (
-            <Box>
-              <Button variant="contained" startIcon={<AddOutlined />} onClick={() => setOpen(true)}>
-                Nuevo proyecto
-              </Button>
-            </Box>
-          )}
-          {projects.data?.data.map((item) => (
-            <Card key={item.id} sx={{ p: 2.5 }}>
-              <Stack direction={{ xs: 'column', sm: 'row' }} justifyContent="space-between" gap={2}>
-                <Box>
-                  <Stack direction="row" spacing={1}>
-                    <Typography fontWeight={800}>{item.name}</Typography>
-                    <Chip size="small" label={item.status} />
-                  </Stack>
-                  <Typography color="text.secondary">
-                    {item.organization.legalName} · {item.renewableTechnologyCode} · {item.province}
-                    , {item.municipality}
-                  </Typography>
-                  <Typography>
-                    {String(item.contractedCapacityMw)} / {String(item.installedCapacityMw)} MW
-                    contratados
-                  </Typography>
-                </Box>
-                {user?.permissions.includes('projects.manage') &&
-                  nextProjectStatus[item.status] && (
-                    <Button
-                      startIcon={<AutorenewOutlined />}
-                      onClick={() =>
-                        transition.mutate({ id: item.id, status: nextProjectStatus[item.status]! })
-                      }
-                    >
-                      Pasar a {nextProjectStatus[item.status]}
-                    </Button>
-                  )}
-              </Stack>
-            </Card>
-          ))}
-        </Stack>
-      )}
-      {tab === 1 && (
-        <Stack spacing={2}>
-          {user?.permissions.includes('contracts.create') && (
+          {can('projects.manage') && (
             <Box>
               <Button
                 variant="contained"
                 startIcon={<AddOutlined />}
-                onClick={() => setContractOpen(true)}
+                onClick={() => setDialog('project')}
+              >
+                Nuevo proyecto
+              </Button>
+            </Box>
+          )}
+          {projects.isLoading ? (
+            <LoadingState label="Cargando proyectos" />
+          ) : projects.isError ? (
+            <ErrorState error={projects.error} onRetry={() => void projects.refetch()} />
+          ) : projects.data?.data.length === 0 ? (
+            <EmptyState
+              title="Sin proyectos registrados"
+              description="Los proyectos renovables respaldan la capacidad de los contratos PPA."
+            />
+          ) : (
+            <>
+              {projects.data?.data.map((item) => (
+                <Card key={item.id} sx={{ p: 2.5 }}>
+                  <Stack
+                    direction={{ xs: 'column', md: 'row' }}
+                    justifyContent="space-between"
+                    gap={2}
+                  >
+                    <Box minWidth={0}>
+                      <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
+                        <Typography component="h2" variant="subtitle1" fontWeight={800}>
+                          {item.name}
+                        </Typography>
+                        <Chip
+                          size="small"
+                          color={projectStatusTone(item.status)}
+                          label={projectStatusLabels[item.status] ?? item.status}
+                        />
+                      </Stack>
+                      <Typography color="text.secondary">
+                        {item.organization.legalName} ·{' '}
+                        {formatTechnology(item.renewableTechnologyCode)} · {item.province},{' '}
+                        {item.municipality}
+                      </Typography>
+                      <Typography>
+                        {formatUnit(item.contractedCapacityMw, 'MW')} contratados de{' '}
+                        {formatUnit(item.installedCapacityMw, 'MW')} instalados
+                      </Typography>
+                      <Typography variant="caption" color="text.secondary">
+                        {item.actualOperationDate
+                          ? `En operación desde ${formatCalendarDate(item.actualOperationDate)}`
+                          : item.estimatedOperationDate
+                            ? `Operación estimada ${formatCalendarDate(item.estimatedOperationDate)}`
+                            : 'Sin fecha de operación estimada'}
+                      </Typography>
+                    </Box>
+                    {can('projects.manage') && projectTransitions[item.status]?.length > 0 && (
+                      <Stack
+                        direction="row"
+                        spacing={1}
+                        flexWrap="wrap"
+                        useFlexGap
+                        alignItems="flex-start"
+                        justifyContent={{ md: 'flex-end' }}
+                        flexShrink={0}
+                      >
+                        {projectTransitions[item.status].map((next) => (
+                          <Button
+                            key={next}
+                            size="small"
+                            variant={isIrreversible(next) ? 'text' : 'outlined'}
+                            color={isIrreversible(next) ? 'error' : 'primary'}
+                            onClick={() => open({ kind: 'project', item, next })}
+                          >
+                            {projectTransitionVerb(item.status, next)}
+                          </Button>
+                        ))}
+                      </Stack>
+                    )}
+                  </Stack>
+                </Card>
+              ))}
+              {pagination(
+                projects.data?.pagination.total ?? 0,
+                projectPage,
+                projectPageSize,
+                setProjectPage,
+                setProjectPageSize,
+              )}
+            </>
+          )}
+        </Stack>
+      )}
+
+      {tab === 1 && (
+        <Stack spacing={2}>
+          {can('contracts.create') && (
+            <Box>
+              <Button
+                variant="contained"
+                startIcon={<AddOutlined />}
+                onClick={() => setDialog('contract')}
               >
                 Nuevo contrato PPA
               </Button>
             </Box>
           )}
-          {contracts.data?.data.map((item) => (
-            <Card key={item.id} sx={{ p: 2.5 }}>
-              <Stack direction="row" justifyContent="space-between">
-                <Box>
-                  <Stack direction="row" spacing={1}>
-                    <Typography fontWeight={800}>{item.contractNumber}</Typography>
-                    <Chip
-                      size="small"
-                      color={item.status === 'VIGENTE' ? 'success' : 'default'}
-                      label={item.status}
-                    />
-                  </Stack>
-                  <Typography color="text.secondary">
-                    {item.project.name} · {item.organization.legalName}
-                  </Typography>
-                  <Typography>
-                    {String(item.capacityMw)} MW · {String(item.price)} {item.currencyCode}
-                  </Typography>
-                </Box>
-                <Stack alignItems="flex-end" spacing={1}>
-                  <Typography variant="body2" color="text.secondary">
-                    {new Date(item.startDate).toLocaleDateString()} –{' '}
-                    {new Date(item.endDate).toLocaleDateString()}
-                  </Typography>
-                  {nextContractStatus[item.status] &&
-                    user?.permissions.includes(
-                      nextContractStatus[item.status] === 'VIGENTE'
-                        ? 'contracts.approve'
-                        : 'contracts.create',
-                    ) && (
-                      <Button
-                        size="small"
-                        onClick={() =>
-                          transitionContract.mutate({
-                            id: item.id,
-                            status: nextContractStatus[item.status]!,
-                          })
-                        }
-                      >
-                        Pasar a {nextContractStatus[item.status]}
-                      </Button>
-                    )}
-                </Stack>
-              </Stack>
-            </Card>
-          ))}
+          {contracts.isLoading ? (
+            <LoadingState label="Cargando contratos" />
+          ) : contracts.isError ? (
+            <ErrorState error={contracts.error} onRetry={() => void contracts.refetch()} />
+          ) : contracts.data?.data.length === 0 ? (
+            <EmptyState
+              title="Sin contratos PPA"
+              description="Los contratos se crean a partir de una adjudicación aprobada y un proyecto de la empresa adjudicada."
+            />
+          ) : (
+            <>
+              {contracts.data?.data.map((item) => {
+                const allowed = (contractTransitions[item.status] ?? []).filter((next) =>
+                  can(contractTransitionPermission(next)),
+                );
+                return (
+                  <Card key={item.id} sx={{ p: 2.5 }}>
+                    <Stack
+                      direction={{ xs: 'column', md: 'row' }}
+                      justifyContent="space-between"
+                      gap={2}
+                    >
+                      <Box minWidth={0}>
+                        <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
+                          <Typography component="h2" variant="subtitle1" fontWeight={800}>
+                            {item.contractNumber}
+                          </Typography>
+                          <Chip
+                            size="small"
+                            color={contractStatusTone(item.status)}
+                            label={contractStatusLabels[item.status] ?? item.status}
+                          />
+                        </Stack>
+                        <Typography color="text.secondary">
+                          {item.project.name} · {item.organization.legalName}
+                        </Typography>
+                        <Typography>
+                          {formatUnit(item.capacityMw, 'MW')} ·{' '}
+                          {formatMoney(item.price, item.currencyCode)}/MWh
+                        </Typography>
+                        <Typography variant="caption" color="text.secondary">
+                          Vigencia {formatCalendarDate(item.startDate)} –{' '}
+                          {formatCalendarDate(item.endDate)}
+                          {item.signatureDate
+                            ? ` · Firmado ${formatCalendarDate(item.signatureDate)}`
+                            : ''}
+                        </Typography>
+                      </Box>
+                      {allowed.length > 0 && (
+                        <Stack
+                          direction="row"
+                          spacing={1}
+                          flexWrap="wrap"
+                          useFlexGap
+                          alignItems="flex-start"
+                          justifyContent={{ md: 'flex-end' }}
+                          flexShrink={0}
+                        >
+                          {allowed.map((next) => (
+                            <Button
+                              key={next}
+                              size="small"
+                              variant={isIrreversible(next) ? 'text' : 'outlined'}
+                              color={isIrreversible(next) ? 'error' : 'primary'}
+                              onClick={() => open({ kind: 'contract', item, next })}
+                            >
+                              {contractTransitionVerb(item.status, next)}
+                            </Button>
+                          ))}
+                        </Stack>
+                      )}
+                    </Stack>
+                  </Card>
+                );
+              })}
+              {pagination(
+                contracts.data?.pagination.total ?? 0,
+                contractPage,
+                contractPageSize,
+                setContractPage,
+                setContractPageSize,
+              )}
+            </>
+          )}
         </Stack>
       )}
-      <Dialog open={open} onClose={() => setOpen(false)} fullWidth maxWidth="sm">
-        <Box component="form" onSubmit={submit}>
-          <DialogTitle>Nuevo proyecto energético</DialogTitle>
-          <DialogContent>
-            <Stack spacing={2} mt={1}>
-              {Object.entries(project).map(([key, value]) => (
-                <TextField
-                  key={key}
-                  required={key !== 'estimatedOperationDate'}
-                  label={
-                    (
-                      {
-                        name: 'Nombre',
-                        renewableTechnologyCode: 'Tecnología',
-                        province: 'Provincia',
-                        municipality: 'Municipio',
-                        installedCapacityMw: 'Capacidad instalada MW',
-                        estimatedOperationDate: 'Operación estimada (ISO)',
-                      } as Record<string, string>
-                    )[key]
-                  }
-                  value={value}
-                  onChange={(event) =>
-                    setProject((current) => ({ ...current, [key]: event.target.value }))
-                  }
-                />
-              ))}
-            </Stack>
-          </DialogContent>
-          <DialogActions>
-            <Button onClick={() => setOpen(false)}>Cancelar</Button>
-            <Button type="submit" variant="contained" disabled={create.isPending}>
-              Crear
-            </Button>
-          </DialogActions>
-        </Box>
-      </Dialog>
-      <Dialog open={contractOpen} onClose={() => setContractOpen(false)} fullWidth maxWidth="sm">
-        <Box component="form" onSubmit={submitContract}>
-          <DialogTitle>Nuevo contrato PPA</DialogTitle>
-          <DialogContent>
-            <Stack spacing={2} mt={1}>
-              {Object.entries(contract).map(([key, value]) => (
-                <TextField
-                  key={key}
-                  required={key !== 'conditions'}
-                  label={
-                    (
-                      {
-                        contractNumber: 'Número de contrato',
-                        awardId: 'ID de adjudicación',
-                        projectId: 'ID de proyecto',
-                        startDate: 'Inicio (ISO)',
-                        endDate: 'Fin (ISO)',
-                        price: 'Precio',
-                        currencyCode: 'Moneda',
-                        capacityMw: 'Capacidad MW',
-                        committedEnergyMwh: 'Energía comprometida MWh',
-                        conditions: 'Condiciones',
-                      } as Record<string, string>
-                    )[key]
-                  }
-                  value={value}
-                  multiline={key === 'conditions'}
-                  onChange={(event) =>
-                    setContract((current) => ({ ...current, [key]: event.target.value }))
-                  }
-                />
-              ))}
-            </Stack>
-          </DialogContent>
-          <DialogActions>
-            <Button onClick={() => setContractOpen(false)}>Cancelar</Button>
-            <Button type="submit" variant="contained" disabled={createContract.isPending}>
-              Crear contrato
-            </Button>
-          </DialogActions>
-        </Box>
-      </Dialog>
+
+      <ProjectDialog
+        open={dialog === 'project'}
+        onClose={() => setDialog(null)}
+        onCreated={(name) => {
+          setDialog(null);
+          notify(`Proyecto ${name} registrado.`);
+          void queryClient.invalidateQueries({ queryKey: ['projects'] });
+        }}
+      />
+      <ContractDialog
+        open={dialog === 'contract'}
+        onClose={() => setDialog(null)}
+        onCreated={(number) => {
+          setDialog(null);
+          notify(`Contrato ${number} creado como borrador.`);
+          void queryClient.invalidateQueries({ queryKey: ['contracts'] });
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pending)}
+        title={
+          pending
+            ? pending.kind === 'project'
+              ? `${projectTransitionVerb(pending.item.status, pending.next)}: ${pending.item.name}`
+              : `${contractTransitionVerb(pending.item.status, pending.next)}: ${pending.item.contractNumber}`
+            : ''
+        }
+        description={
+          irreversible
+            ? 'Es un estado final: el cambio no se puede deshacer.'
+            : 'El cambio queda en el historial del registro y en la auditoría con su motivo.'
+        }
+        summary={
+          pending && (
+            <SummaryList
+              items={
+                pending.kind === 'project'
+                  ? [
+                      ['Empresa', pending.item.organization.legalName],
+                      [
+                        'Estado',
+                        `${projectStatusLabels[pending.item.status]} → ${projectStatusLabels[pending.next]}`,
+                      ],
+                      ['Capacidad', formatUnit(pending.item.installedCapacityMw, 'MW')],
+                    ]
+                  : [
+                      ['Proyecto', pending.item.project.name],
+                      ['Empresa', pending.item.organization.legalName],
+                      [
+                        'Estado',
+                        `${contractStatusLabels[pending.item.status]} → ${contractStatusLabels[pending.next]}`,
+                      ],
+                      [
+                        'Vigencia',
+                        `${formatCalendarDate(pending.item.startDate)} – ${formatCalendarDate(pending.item.endDate)}`,
+                      ],
+                    ]
+              }
+            />
+          )
+        }
+        destructive={irreversible}
+        confirmLabel={
+          pending
+            ? pending.kind === 'project'
+              ? projectTransitionVerb(pending.item.status, pending.next)
+              : contractTransitionVerb(pending.item.status, pending.next)
+            : 'Confirmar'
+        }
+        confirmDisabled={needsSignature && !extraDate}
+        reason={{ label: 'Motivo del cambio', minLength: 10 }}
+        pending={transition.isPending}
+        error={transition.error}
+        onConfirm={(reason) => pending && transition.mutate({ target: pending, reason: reason! })}
+        onClose={() => setPending(null)}
+      >
+        {needsSignature && (
+          <TextField
+            required
+            fullWidth
+            type="date"
+            label="Fecha de firma"
+            value={extraDate}
+            onChange={(event) => setExtraDate(event.target.value)}
+            helperText="Fecha en que las partes firmaron el contrato. Obligatoria para activarlo."
+            sx={{ mt: 2.5 }}
+            slotProps={{ inputLabel: { shrink: true }, htmlInput: { max: todayInput() } }}
+          />
+        )}
+        {pending?.kind === 'project' && pending.next === 'OPERATIVO' && (
+          <TextField
+            fullWidth
+            type="date"
+            label="Fecha real de entrada en operación"
+            value={extraDate}
+            onChange={(event) => setExtraDate(event.target.value)}
+            helperText="Opcional. Si se deja vacía se registra la fecha de hoy."
+            sx={{ mt: 2.5 }}
+            slotProps={{ inputLabel: { shrink: true }, htmlInput: { max: todayInput() } }}
+          />
+        )}
+      </ConfirmDialog>
     </Stack>
   );
 }
