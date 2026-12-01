@@ -1,4 +1,14 @@
 import type { Page, Route } from '@playwright/test';
+import {
+  awardsSeed,
+  contractNext,
+  contractsSeed,
+  evaluationsSeed,
+  hydroBids,
+  matricesSeed,
+  projectNext,
+  projectsSeed,
+} from './lifecycle-fixtures';
 
 /**
  * Deterministic in-browser double of the EcoSoft API for UI tests. It keeps two identities in
@@ -30,13 +40,16 @@ const permissionsA = [
   'documents.read',
   'documents.manage',
   'evaluations.read',
+  'evaluations.submit',
   'evaluations.manage',
   'awards.read',
   'awards.manage',
+  'awards.approve',
   'projects.read',
   'projects.manage',
   'contracts.read',
   'contracts.create',
+  'contracts.approve',
   'ai.use',
   'ai.review',
   'reports.read',
@@ -398,6 +411,7 @@ const bidsSeed = () => [
       commercialName: 'Solar Caribe',
     },
   },
+  ...hydroBids(ORG_SOLAR),
 ];
 
 const documentsSeed = () => [
@@ -534,6 +548,13 @@ export class MockApi {
   analyses: Record<string, unknown>[] = [];
   extractedDocuments = new Set<string>();
   invitations = invitationsSeed();
+  matrices = matricesSeed();
+  evaluations = evaluationsSeed(ORG_SOLAR);
+  awards = awardsSeed(ORG_SOLAR);
+  projects = projectsSeed(ORG_SOLAR);
+  contracts = contractsSeed(ORG_SOLAR);
+  /** Bodies of lifecycle requests (status changes, approvals), to assert what was sent. */
+  sent: { path: string; body: unknown }[] = [];
   dashboard: Record<UserKey, ReturnType<typeof dashboardFor>> = {
     A: dashboardFor('A'),
     B: dashboardFor('B'),
@@ -566,6 +587,253 @@ export class MockApi {
 
   async install(page: Page) {
     await page.route(`${API}/**`, (route) => this.handle(route));
+  }
+
+  private lifecycle(
+    path: string,
+    method: string,
+    url: URL,
+    body: unknown,
+    user: (typeof identities)[UserKey]['user'],
+    apiError: (status: number, code: string, message: string) => Promise<void>,
+    json: (status: number, body?: unknown) => Promise<void>,
+    list: <T>(items: T[]) => Promise<void>,
+    scoped: <T extends { organizationId?: string }>(items: T[]) => T[],
+  ): Promise<void> | undefined {
+    const input = (body ?? {}) as Record<string, unknown>;
+    const text = (value: unknown, fallback = '') => (typeof value === 'string' ? value : fallback);
+    const record = () => this.sent.push({ path, body });
+    const can = (permission: string) =>
+      (user.permissions as readonly string[]).includes(permission);
+
+    if (path === '/evaluations/matrices' && method === 'GET')
+      return json(200, { data: this.matrices });
+    if (path === '/evaluations/matrices' && method === 'POST') {
+      record();
+      const auction = this.auctions.find((item) => item.id === input.auctionId);
+      if (!auction || !['CERRADA', 'EN_EVALUACION'].includes(auction.status))
+        return apiError(409, 'AUCTION_NOT_EVALUABLE', 'La subasta no admite matrices.');
+      const versions = this.matrices.filter((item) => item.auctionId === auction.id);
+      const created = {
+        ...matricesSeed()[1]!,
+        id: `m1000000-0000-4000-8000-00000000010${this.matrices.length}`,
+        auctionId: auction.id,
+        name: String(input.name),
+        versionNumber: versions.length + 1,
+        auction: { code: auction.code, title: auction.title, status: auction.status },
+      };
+      this.matrices.unshift(created);
+      return json(201, { data: created });
+    }
+    const publishMatch = /^\/evaluations\/matrices\/([^/]+)\/publish$/.exec(path);
+    if (publishMatch && method === 'POST') {
+      record();
+      const matrix = this.matrices.find((item) => item.id === publishMatch[1]);
+      if (!matrix) return apiError(404, 'MATRIX_NOT_FOUND', 'La matriz no existe.');
+      if (matrix.status !== 'BORRADOR')
+        return apiError(409, 'MATRIX_IMMUTABLE', 'La matriz ya fue publicada.');
+      for (const other of this.matrices)
+        if (other.auctionId === matrix.auctionId && other.status === 'PUBLICADA')
+          other.status = 'ARCHIVADA';
+      Object.assign(matrix, { status: 'PUBLICADA', publishedAt: new Date().toISOString() });
+      return json(200, { data: matrix });
+    }
+    if (path === '/evaluations' && method === 'GET') return list(scoped(this.evaluations));
+    if (path === '/evaluations' && method === 'POST') {
+      record();
+      if (!can('evaluations.submit'))
+        return apiError(403, 'FORBIDDEN', 'No tiene permisos para esta operación.');
+      const matrix = this.matrices.find(
+        (item) => item.id === input.matrixId && item.status === 'PUBLICADA',
+      );
+      if (!matrix) return apiError(404, 'MATRIX_NOT_FOUND', 'La matriz publicada no existe.');
+      const bid = this.bids.find(
+        (item) =>
+          item.id === input.bidId &&
+          item.auctionId === matrix.auctionId &&
+          item.status === 'EN_EVALUACION',
+      );
+      if (!bid)
+        return apiError(409, 'BID_NOT_EVALUABLE', 'La oferta no está disponible para evaluación.');
+      const scores = (input.scores ?? []) as { criterionId: string; score: number }[];
+      const total = scores.reduce((sum, item) => {
+        const criterion = matrix.criteria.find((candidate) => candidate.id === item.criterionId);
+        return (
+          sum +
+          (criterion
+            ? (item.score / Number(criterion.maximumScore)) * Number(criterion.weight) * 100
+            : 0)
+        );
+      }, 0);
+      const created = {
+        ...evaluationsSeed(bid.organizationId)[0]!,
+        id: `e1000000-0000-4000-8000-00000000010${this.evaluations.length}`,
+        bidId: bid.id,
+        matrixId: matrix.id,
+        type: String(input.type),
+        totalScore: String(total),
+        submittedAt: new Date().toISOString(),
+        evaluator: {
+          id: user.id,
+          firstName: user.firstName,
+          lastName: user.lastName,
+          email: user.email,
+        },
+        bid: {
+          projectName: bid.projectName,
+          organizationId: bid.organizationId,
+          organization: { legalName: bid.organization.legalName },
+          auction: { id: bid.auctionId, code: bid.auction.code },
+        },
+      };
+      this.evaluations.unshift(created);
+      return json(201, { data: created });
+    }
+    if (path === '/evaluations/awards/list') return json(200, { data: scoped(this.awards) });
+    if (path === '/evaluations/awards' && method === 'POST') {
+      record();
+      const bid = this.bids.find(
+        (item) => item.id === input.bidId && item.status === 'EN_EVALUACION',
+      );
+      const types = new Set(
+        this.evaluations.filter((item) => item.bidId === input.bidId).map((item) => item.type),
+      );
+      if (!bid || !types.has('TECNICA') || !types.has('FINANCIERA'))
+        return apiError(
+          409,
+          'INCOMPLETE_BID_EVALUATION',
+          'La oferta requiere evaluación técnica y financiera enviada.',
+        );
+      return json(201, { data: {} });
+    }
+    const approveMatch = /^\/evaluations\/awards\/([^/]+)\/approve$/.exec(path);
+    if (approveMatch && method === 'POST') {
+      record();
+      const award = this.awards.find((item) => item.id === approveMatch[1]);
+      if (!award) return apiError(404, 'AWARD_NOT_FOUND', 'La adjudicación no existe.');
+      if (award.status !== 'BORRADOR')
+        return apiError(409, 'AWARD_ALREADY_DECIDED', 'La adjudicación ya fue decidida.');
+      if (text(input.reason).trim().length < 10)
+        return apiError(400, 'VALIDATION_ERROR', 'Los datos enviados no son válidos.');
+      Object.assign(award, {
+        status: 'APROBADA',
+        approvedAt: new Date().toISOString(),
+        approvedBy: { firstName: user.firstName, lastName: user.lastName },
+      });
+      for (const bid of this.bids)
+        if (bid.auctionId === award.auctionId && bid.status === 'EN_EVALUACION')
+          bid.status = bid.id === award.bidId ? 'ADJUDICADA' : 'NO_SELECCIONADA';
+      const auction = this.auctions.find((item) => item.id === award.auctionId);
+      if (auction) auction.status = 'ADJUDICADA';
+      return json(200, { data: award });
+    }
+
+    if (path === '/projects' && method === 'GET') {
+      const organizationId = url.searchParams.get('organizationId');
+      return list(
+        scoped(this.projects).filter(
+          (item) => !organizationId || item.organizationId === organizationId,
+        ),
+      );
+    }
+    if (path === '/projects' && method === 'POST') {
+      record();
+      const created = {
+        ...projectsSeed(user.organizationId)[0]!,
+        id: `p1000000-0000-4000-8000-00000000010${this.projects.length}`,
+        organizationId: text(input.organizationId, user.organizationId),
+        name: String(input.name),
+        status: 'PROPUESTO',
+        installedCapacityMw: String(input.installedCapacityMw),
+        contractedCapacityMw: '0',
+      };
+      this.projects.unshift(created);
+      return json(201, { data: created });
+    }
+    const projectStatus = /^\/projects\/([^/]+)\/status$/.exec(path);
+    if (projectStatus && method === 'PATCH') {
+      record();
+      const project = scoped(this.projects).find((item) => item.id === projectStatus[1]);
+      if (!project)
+        return apiError(404, 'PROJECT_NOT_FOUND', 'El proyecto no existe o no está disponible.');
+      const next = String(input.status);
+      if (!projectNext[project.status]?.includes(next))
+        return apiError(
+          409,
+          'INVALID_PROJECT_TRANSITION',
+          `No se puede cambiar de ${project.status} a ${next}.`,
+        );
+      project.status = next;
+      if (next === 'OPERATIVO')
+        project.actualOperationDate = text(input.actualOperationDate, new Date().toISOString());
+      return json(200, { data: project });
+    }
+    if (path === '/contracts' && method === 'GET') return list(scoped(this.contracts));
+    if (path === '/contracts' && method === 'POST') {
+      record();
+      const award = this.awards.find(
+        (item) => item.id === input.awardId && item.status === 'APROBADA',
+      );
+      const project = this.projects.find((item) => item.id === input.projectId);
+      if (!award || !project || project.organizationId !== award.bid.organizationId)
+        return apiError(
+          409,
+          'INVALID_CONTRACT_ORIGIN',
+          'La adjudicación y el proyecto no son compatibles.',
+        );
+      if (input.currencyCode !== award.bid.currencyCode)
+        return apiError(
+          400,
+          'CONTRACT_PRICE_MISMATCH',
+          'El precio o moneda no respeta la adjudicación.',
+        );
+      const created = {
+        ...contractsSeed(project.organizationId)[0]!,
+        id: `k1000000-0000-4000-8000-00000000010${this.contracts.length}`,
+        organizationId: project.organizationId,
+        contractNumber: String(input.contractNumber).toUpperCase(),
+        status: 'BORRADOR',
+        capacityMw: String(input.capacityMw),
+        price: String(input.price),
+        currencyCode: String(input.currencyCode),
+        startDate: String(input.startDate),
+        endDate: String(input.endDate),
+        project: { name: project.name },
+        organization: { legalName: award.bid.organization.legalName },
+      };
+      this.contracts.unshift(created);
+      return json(201, { data: created });
+    }
+    const contractStatus = /^\/contracts\/([^/]+)\/status$/.exec(path);
+    if (contractStatus && method === 'PATCH') {
+      record();
+      const next = String(input.status);
+      if (!can(next === 'VIGENTE' ? 'contracts.approve' : 'contracts.create'))
+        return apiError(
+          403,
+          'FORBIDDEN',
+          'No tiene permisos para realizar esta transición contractual.',
+        );
+      const contract = scoped(this.contracts).find((item) => item.id === contractStatus[1]);
+      if (!contract)
+        return apiError(404, 'CONTRACT_NOT_FOUND', 'El contrato no existe o no está disponible.');
+      if (!contractNext[contract.status]?.includes(next))
+        return apiError(
+          409,
+          'INVALID_CONTRACT_TRANSITION',
+          `No se puede cambiar de ${contract.status} a ${next}.`,
+        );
+      if (next === 'VIGENTE' && !(input.signatureDate ?? contract.signatureDate))
+        return apiError(
+          400,
+          'SIGNATURE_REQUIRED',
+          'La fecha de firma es obligatoria para activar el contrato.',
+        );
+      contract.status = next;
+      if (input.signatureDate) contract.signatureDate = text(input.signatureDate);
+      return json(200, { data: contract });
+    }
+    return undefined;
   }
 
   private async handle(route: Route) {
@@ -719,7 +987,13 @@ export class MockApi {
 
     if (path === '/bids' && method === 'GET') {
       const status = url.searchParams.get('status');
-      return list(scoped(this.bids).filter((bid) => !status || bid.status === status));
+      const auctionId = url.searchParams.get('auctionId');
+      return list(
+        scoped(this.bids).filter(
+          (bid) =>
+            (!status || bid.status === status) && (!auctionId || bid.auctionId === auctionId),
+        ),
+      );
     }
     if (path === '/bids' && method === 'POST') {
       const input = body as Record<string, unknown>;
@@ -789,20 +1063,11 @@ export class MockApi {
       });
     }
 
-    if (path === '/projects') {
-      return list(
-        scoped([
-          {
-            id: 'p1000000-0000-4000-8000-000000000001',
-            organizationId: ORG_SOLAR,
-            organization: { legalName: 'Solar Caribe S.R.L.', commercialName: 'Solar Caribe' },
-            name: 'Parque solar Baní II',
-            province: 'Peravia',
-            renewableTechnologyCode: 'SOLAR',
-          },
-        ]),
-      );
-    }
+    // Evaluations, awards, projects and contracts, following evaluations.routes.ts,
+    // projects.routes.ts and contracts.routes.ts (state rules, scoping and error codes).
+    const lifecycle = this.lifecycle(path, method, url, body, user, apiError, json, list, scoped);
+    // A handled request returns the fulfilment promise; undefined means "not a lifecycle route".
+    if (lifecycle) return lifecycle;
     if (path === '/organizations') {
       return list([
         {

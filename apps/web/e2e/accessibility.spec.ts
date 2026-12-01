@@ -74,6 +74,27 @@ for (const scheme of ['light', 'dark'] as const) {
       expect(await audit(page)).toEqual([]);
     });
 
+    test('evaluaciones, contratos y sus confirmaciones', async ({ page }) => {
+      await loginAs(page, 'A');
+      await expect(page).not.toHaveURL(/\/login/);
+      await page.goto('/evaluaciones');
+      await expect(page.getByText('Matriz hidro pequeña escala')).toBeVisible();
+      expect(await audit(page)).toEqual([]);
+      await page.getByRole('tab', { name: /Adjudicaciones/ }).click();
+      await page.getByRole('button', { name: 'Aprobar' }).click();
+      await openedDialog(page);
+      expect(await audit(page)).toEqual([]);
+      await page.keyboard.press('Escape');
+
+      await page.goto('/contratos');
+      await page.getByRole('tab', { name: /Contratos/ }).click();
+      await expect(page.getByText('PPA-2026-011')).toBeVisible();
+      expect(await audit(page)).toEqual([]);
+      await page.getByRole('button', { name: 'Activar (firmado)' }).click();
+      await openedDialog(page);
+      expect(await audit(page)).toEqual([]);
+    });
+
     test('asistencia documental', async ({ page }) => {
       await loginAs(page, 'A');
       await expect(page).not.toHaveURL(/\/login/);
