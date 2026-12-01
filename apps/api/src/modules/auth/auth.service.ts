@@ -60,6 +60,35 @@ async function issueSession(
   return { accessToken, refreshToken: refresh.token, user: sessionUser };
 }
 
+/**
+ * A rotated token presented again is normally theft (RFC 6819 §5.2.2.3): the whole family is
+ * revoked. Two tabs of the same browser can however send the same cookie when both refresh at
+ * once; if the second request arrives just after the first rotated, it finds the token already
+ * revoked. That is treated as a concurrent tab only when all of these hold:
+ *  - the token was rotated (it has a successor in its family; logout creates none),
+ *  - within REFRESH_ROTATION_GRACE_SECONDS of the rotation,
+ *  - the successor was issued to the same user agent and IP as this request.
+ * The answer is REFRESH_CONFLICT, which issues nothing: the tab retries with the cookie its
+ * browser now holds. A thief (different client) or a late replay still revokes the family.
+ */
+async function isConcurrentRotation(
+  stored: { familyId: string; createdAt: Date; revokedAt: Date },
+  metadata: RequestMetadata,
+): Promise<boolean> {
+  const graceMs = env.REFRESH_ROTATION_GRACE_SECONDS * 1000;
+  if (graceMs === 0 || Date.now() - stored.revokedAt.getTime() > graceMs) return false;
+  const successor = await prisma.refreshToken.findFirst({
+    where: { familyId: stored.familyId, createdAt: { gt: stored.createdAt } },
+    orderBy: { createdAt: 'asc' },
+    select: { ipAddress: true, userAgent: true },
+  });
+  return (
+    successor !== null &&
+    successor.ipAddress === (metadata.ipAddress ?? null) &&
+    successor.userAgent === (metadata.userAgent ?? null)
+  );
+}
+
 let timingHash: Promise<string> | undefined;
 /** Same cost as a real password check (bcrypt, 12 rounds) against a throwaway hash. */
 const equalizeTiming = async (password: string): Promise<void> => {
@@ -142,6 +171,13 @@ export const authService = {
       throw new AppError(401, 'INVALID_REFRESH_TOKEN', 'La sesión no es válida o expiró.');
     }
     if (stored.revokedAt) {
+      if (await isConcurrentRotation({ ...stored, revokedAt: stored.revokedAt }, metadata)) {
+        throw new AppError(
+          401,
+          'REFRESH_CONFLICT',
+          'La sesión se renovó en otra pestaña. Reintente la operación.',
+        );
+      }
       await prisma.refreshToken.updateMany({
         where: { familyId: stored.familyId, revokedAt: null },
         data: { revokedAt: new Date() },

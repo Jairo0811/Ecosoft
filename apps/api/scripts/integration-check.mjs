@@ -162,15 +162,38 @@ const main = async () => {
     first.status,
     second.status,
   ]);
-  const replay = await call('POST', '/auth/refresh', { cookie: rotating.cookie, headers: TRUSTED });
-  check(replay.status === 401, 'reutilizar un refresh token ya rotado -> 401');
-  const familyAfterReplay = await call('POST', '/auth/refresh', {
+  // Same browser, just after the rotation (a second tab): conflict, nothing issued, family alive.
+  const sameTab = await call('POST', '/auth/refresh', {
+    cookie: rotating.cookie,
+    headers: TRUSTED,
+  });
+  check(
+    sameTab.status === 401 && sameTab.body?.code === 'REFRESH_CONFLICT' && !sameTab.cookie,
+    'otra pestaña del mismo navegador con el token recién rotado -> REFRESH_CONFLICT sin credenciales',
+    [sameTab.status, sameTab.body?.code],
+  );
+  const winnerRetry = await call('POST', '/auth/refresh', {
     cookie: winners[0]?.cookie,
+    headers: TRUSTED,
+  });
+  check(winnerRetry.status === 200, 'tras el conflicto, la cookie vigente sigue renovando');
+  // A different client replaying the rotated token is theft: the whole family is revoked.
+  const replay = await call('POST', '/auth/refresh', {
+    cookie: rotating.cookie,
+    headers: { ...TRUSTED, 'User-Agent': 'integration-check-replayer/1.0' },
+  });
+  check(
+    replay.status === 401 && replay.body?.code === 'TOKEN_REUSE_DETECTED',
+    'reutilizar un refresh token ya rotado desde otro cliente -> TOKEN_REUSE_DETECTED',
+    [replay.status, replay.body?.code],
+  );
+  const familyAfterReplay = await call('POST', '/auth/refresh', {
+    cookie: winnerRetry.cookie,
     headers: TRUSTED,
   });
   check(
     familyAfterReplay.status === 401,
-    'la reutilización revoca toda la familia (el token ganador también queda inválido)',
+    'la reutilización revoca toda la familia (el token más reciente también queda inválido)',
   );
 
   const loggedOut = await login(ADMIN_EMAIL, ADMIN_PASSWORD);

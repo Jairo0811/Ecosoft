@@ -28,8 +28,11 @@ Base URL: `/api/v1`. La documentación navegable se sirve en `/api/docs`.
 | GET    | `/audit`         | `audit.read`         |
 
 `/auth/refresh` rota el refresh token de forma atómica: si dos pestañas renuevan a la vez, una
-gana y la otra recibe `409 REFRESH_CONFLICT` (el cliente web reintenta una vez con la cookie
-vigente). Reutilizar un refresh token ya rotado revoca toda la familia de sesión. `/auth/logout`
+gana y la otra recibe `401 REFRESH_CONFLICT` (el cliente web reintenta una vez con la cookie
+vigente). Lo mismo ocurre si la segunda pestaña llega justo después de la rotación desde el mismo
+navegador (ventana `REFRESH_ROTATION_GRACE_SECONDS`, ver `docs/security.md`); `REFRESH_CONFLICT`
+nunca emite credenciales. Reutilizar un refresh token ya rotado desde otro cliente, o fuera de la
+ventana, responde `401 TOKEN_REUSE_DETECTED` y revoca toda la familia de sesión. `/auth/logout`
 revoca la cookie aunque el access token haya expirado, pero nunca una cookie de otro usuario.
 
 ## Fase 2

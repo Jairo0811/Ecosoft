@@ -12,6 +12,12 @@ const envSchema = z.object({
   JWT_REFRESH_SECRET: z.string().min(32),
   ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(900),
   REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().min(1).max(30).default(7),
+  /**
+   * Seconds after a rotation during which the token just rotated, presented again from the same
+   * browser (same user agent and IP as its successor), is answered as a concurrent tab
+   * (REFRESH_CONFLICT, no credentials issued) instead of as theft. 0 disables the window.
+   */
+  REFRESH_ROTATION_GRACE_SECONDS: z.coerce.number().int().min(0).max(60).default(10),
   INVITATION_TTL_HOURS: z.coerce.number().int().min(1).max(168).default(48),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
   DOCUMENT_STORAGE_PATH: z.string().min(1).default('.data/documents'),

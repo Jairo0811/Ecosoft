@@ -18,6 +18,20 @@
   organización, el alcance falla cerrado (UUID nulo) y la analítica no devuelve datos globales.
 - Rotación atómica del refresh token: una renovación concurrente recibe `REFRESH_CONFLICT` y la
   reutilización de un token rotado revoca la familia completa.
+- Pestañas simultáneas: si una segunda pestaña presenta el token **recién** rotado, se responde
+  `REFRESH_CONFLICT` (sin emitir credenciales) en lugar de revocar la familia, solo si se cumplen
+  las tres condiciones: el token tiene sucesor (fue rotado, no cerrado por logout), la rotación
+  ocurrió hace menos de `REFRESH_ROTATION_GRACE_SECONDS` (10 s; `0` lo desactiva) y el sucesor
+  se emitió al mismo user-agent e IP. Un cliente distinto, o la misma presentación fuera de la
+  ventana, sigue siendo robo y revoca la familia. Límite conocido: un atacante que comparte IP y
+  user-agent con la víctima dentro de esos segundos no dispara la revocación, aunque tampoco
+  obtiene credenciales; y con `TRUST_PROXY` mal configurado todas las IP pueden coincidir.
+- Cliente web: cada cambio de identidad en la pestaña (login, logout, expiración) abre una nueva
+  "época" de sesión. Un refresh o una petición de una época anterior que termine tarde no guarda
+  tokens, no cierra la sesión actual y no se repite con las credenciales de la nueva identidad.
+  Refresh, logout y login se ejecutan en cola por pestaña, para que un `Set-Cookie` tardío no
+  sustituya la cookie de otro usuario y el logout revoque la cookie vigente. La coordinación
+  entre pestañas sigue dependiendo de `REFRESH_CONFLICT`.
 - El login dedica una comparación bcrypt a cada rechazo, de modo que el tiempo de respuesta no
   revela si la cuenta existe, está bloqueada o inactiva; el mensaje de error es uniforme.
 
